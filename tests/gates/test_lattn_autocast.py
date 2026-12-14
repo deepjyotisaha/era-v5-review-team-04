@@ -87,12 +87,23 @@ def test_under_bf16_autocast_bf16_inputs_follow_the_documented_rule(n_heads):
     assert torch.equal(mix, lattn_mix(x, deltas, n_heads))
 
 
-def test_under_bf16_autocast_the_gradient_matches_fp32():
-    def grad(autocast):
+@pytest.mark.parametrize("n_heads", [1, 4])
+def test_under_bf16_autocast_the_gradient_matches_fp32(n_heads):
+    # The loss weights the output with fixed random numbers. sum(out**2) would not do: rn(mix) has RMS 1, so with y = 0
+    # that loss is a constant and every gradient is about zero, which passes before the fix too (KE2 review on #7).
+    weight = torch.randn(B, T, D, generator=torch.Generator().manual_seed(1))
+
+    def grads(autocast):
         x, deltas = inputs()
         x.requires_grad_(True)
+        for d in deltas:
+            d.requires_grad_(True)
         with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
-            out = LayerAttention(8)(torch.zeros_like(x), x, deltas)
-        out.float().square().sum().backward()
-        return x.grad
-    torch.testing.assert_close(grad(True), grad(False), rtol=1e-4, atol=1e-4)
+            out = LayerAttention(8, n_heads)(torch.zeros_like(x), x, deltas)
+        (out.float() * weight).sum().backward()
+        return x.grad, torch.stack([d.grad for d in deltas])
+
+    # Before the fix: off by 1.7 to 3.2% for x and about 0.5% for the deltas (bf16 logits). With it: the same numbers.
+    for got, want in zip(grads(True), grads(False)):
+        assert want.abs().max() > 1e-4  # a real gradient, not a near-zero one
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5 * want.abs().max().item())
